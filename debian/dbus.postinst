@@ -10,7 +10,7 @@ LAUNCHER=/usr/lib/dbus-1.0/dbus-daemon-launch-helper
 # This is what the init script would do, but it's simpler (and less
 # dependent on sysvinit vs. Upstart vs. etc.) if we do it directly.
 reload_dbus_config() {
-    [ -S /var/run/dbus/system_bus_socket ] || return 0
+    [ -S /run/dbus/system_bus_socket ] || return 0
 
     dbus-send --print-reply --system --type=method_call \
         --dest=org.freedesktop.DBus \
@@ -34,31 +34,23 @@ if [ -z "${DPKG_ROOT:-}" ] && [ "$1" = configure ] && [ -n "$2" ]; then
     # system bus is not supported by upstream). The code added by
     # dh_installinit -r creates a start action, below.
 
-    # Recommend a reboot if there is a dbus-daemon running in the same root
-    # as us. Deliberately not using anything init-related here, to be
-    # init-agnostic: if we get a false positive (at least one dbus-daemon
-    # is running but it isn't the system bus) that isn't the end of the
-    # world, because it's probably a session bus, so the user needs to
-    # log out and back in anyway.
-    #
-    # Debian has /usr/bin/dbus-daemon, Ubuntu has /bin/dbus-daemon.
-    # Look for both.
-    if pidof -c /bin/dbus-daemon /usr/bin/dbus-daemon >/dev/null; then
-        echo "A reboot is required to replace the running dbus-daemon." >&2
-        echo "Please reboot the system when convenient." >&2
+    # Unconditionally recommend a reboot, without bothering with any checks.
+    # If the system is running and dbus is installed, it is very likely
+    # that a reboot is needed in most cases on upgrade.
+    echo "A reboot may be required to replace a running dbus-daemon." >&2
+    echo "Please reboot the system when convenient." >&2
 
-        # trigger an update notification that recommends a reboot
-        # (used by unattended-upgrades etc.)
-        touch /var/run/reboot-required || true
+    # trigger an update notification that recommends a reboot
+    # (used by unattended-upgrades etc.)
+    touch /run/reboot-required || true
 
-        if ! grep -Fqsx dbus /run/reboot-required.pkgs; then
-            echo dbus >> /run/reboot-required.pkgs || true
-        fi
-
-        # same thing for the older update-notifier interface
-        [ -x /usr/share/update-notifier/notify-reboot-required ] && \
-            /usr/share/update-notifier/notify-reboot-required || true
+    if ! grep -Fqsx dbus /run/reboot-required.pkgs; then
+        echo dbus >> /run/reboot-required.pkgs || true
     fi
+
+    # same thing for the older update-notifier interface
+    [ -x /usr/share/update-notifier/notify-reboot-required ] && \
+        /usr/share/update-notifier/notify-reboot-required || true
 fi
 
 #DEBHELPER#
