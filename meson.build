@@ -21,7 +21,7 @@
 
 project('dbus',
     'c',
-    version: '1.16.2',
+    version: '1.16.6',
     meson_version: '>=0.56',
 )
 
@@ -70,7 +70,7 @@ config.set_quoted('DBUS_DAEMON_NAME', 'dbus-daemon')
 lt_current = 41
 ## increment any time the source changes;
 ## set to 0 if you increment CURRENT
-lt_revision = 3
+lt_revision = 5
 ## increment if any interfaces have been added;
 ## set to 0 if any interfaces have been changed or removed.
 ## removal has precedence over adding, so set to 0 if both happened.
@@ -105,6 +105,9 @@ platform_cygwin = host_os.contains('cygwin')
 platform_win32ce = host_os.contains('mingw32ce')
 
 platform_unix = not platform_windows
+
+# "sunos" is either Solaris or illumos in meson
+platform_sunos = (host_os == 'sunos')
 
 config.set('DBUS_UNIX',   platform_unix)
 config.set('DBUS_CYGWIN', platform_cygwin)
@@ -171,14 +174,14 @@ compile_args = [
 # See https://gitlab.freedesktop.org/dbus/dbus/-/issues/4
 compile_args += ['-fno-strict-aliasing']
 
-if host_os.contains('solaris')
+if platform_sunos
     compile_args += [
         # Solaris' C library apparently needs these runes to be threadsafe...
         '-D_POSIX_PTHREAD_SEMANTICS',
         # ... this opt-in to get sockaddr_in6 and sockaddr_storage...
         '-D__EXTENSIONS__',
         # ... and this opt-in to get file descriptor passing support
-        ' -D_XOPEN_SOURCE=500',
+        '-D_XOPEN_SOURCE=500',
     ]
 endif
 
@@ -362,6 +365,16 @@ config.set(
     and cc.has_header_symbol('time.h', 'clock_getres', args: compile_args_c),
 )
 
+fallback_subproject_options = [
+    'werror=false',
+]
+
+if cc.get_id() != 'msvc'
+    # TODO: Ideally we'd have default_library=static with MSVC too,
+    # but see https://gitlab.freedesktop.org/dbus/dbus/-/issues/549
+    fallback_subproject_options += ['default_library=static']
+endif
+
 # Controls whether message bus daemon is built. Tests which depend on
 # a running dbus-daemon will be disabled if message_bus is not set.
 message_bus = get_option('message_bus')
@@ -373,8 +386,9 @@ else
         'glib-2.0', version: '>=2.40',
         required: get_option('modular_tests'),
         fallback: ['glib', 'libglib_dep'],
-        default_options: [
-           'tests=false',
+        default_options: fallback_subproject_options + [
+            'introspection=disabled',
+            'tests=false',
         ],
     )
 endif
@@ -394,7 +408,12 @@ endif
 use_glib = glib.found() and gio.found()
 
 if message_bus
-    expat = dependency('expat')
+    expat = dependency(
+        'expat',
+        default_options: fallback_subproject_options + [
+            'build_tests=false',
+        ],
+    )
 else
     expat = dependency('', required: false)
 endif
@@ -429,7 +448,7 @@ else
     endif
 endif
 
-if get_option('epoll').disabled()
+if get_option('epoll').disabled() or (get_option('epoll').auto() and (host_os != 'linux'))
     use_linux_epoll = false
 else
     use_linux_epoll = (
@@ -532,8 +551,8 @@ endif
 have_console_owner_file = false
 console_owner_file = get_option('solaris_console_owner_file')
 if console_owner_file != ''
-  if not host_os.contains('solaris')
-    error('solaris_console_owner_file is only supported on Solaris)')
+  if not platform_sunos
+    error('solaris_console_owner_file is only supported on Solaris or illumos')
   endif
   have_console_owner_file = true
   if console_owner_file == 'auto'
@@ -626,6 +645,25 @@ foreach function : ['socket', 'socketpair']
             dependencies: network_libs + [socket_lib],
         )
             network_libs += [socket_lib]
+            break
+        endif
+    endif
+endforeach
+
+# getsockname(), getpeername() might be in -lnsl, for example on older Solaris
+foreach function : ['getsockname', 'getpeername']
+    if not cc.has_function(
+        function,
+        args: compile_args_c,
+        dependencies: network_libs,
+    )
+        nsl_lib = cc.find_library('nsl', required: false)
+        if nsl_lib.found() and cc.has_function(
+            function,
+            args: compile_args_c,
+            dependencies: network_libs + [nsl_lib],
+        )
+            network_libs += [nsl_lib]
             break
         endif
     endif
@@ -1059,13 +1097,19 @@ values = run_command(python, '-c',
 values += '/tmp'
 default_socket_dir = values.strip().split('\n')[0]
 
-test_socket_dir = get_option('test_socket_dir')
-if test_socket_dir == ''
-    test_socket_dir = default_socket_dir
+if platform_unix
+    test_socket_dir = get_option('test_socket_dir')
+
+    if test_socket_dir == ''
+        test_socket_dir = default_socket_dir
+    endif
+
+    config.set_quoted('DBUS_TEST_SOCKET_DIR', test_socket_dir)
+    test_listen = 'unix:tmpdir=' + test_socket_dir
+else
+    test_listen = 'tcp:host=localhost'
 endif
-test_listen = platform_unix ? 'unix:tmpdir=' + test_socket_dir : 'tcp:host=localhost'
 config.set_quoted('TEST_LISTEN', test_listen)
-config.set_quoted('DBUS_TEST_SOCKET_DIR', test_socket_dir)
 data_config.set('TEST_LISTEN', test_listen)
 
 session_socket_dir = get_option('session_socket_dir')
@@ -1376,10 +1420,15 @@ summary_dict += {
     'System bus user':          dbus_user,
     'Session bus services dir':
         get_option('prefix') / get_option('datadir') / 'dbus-1' / 'services',
-    'Tests socket dir':         test_socket_dir,
 }
 
-if host_os.contains('solaris')
+if platform_unix
+    summary_dict += {
+        'Tests socket dir': test_socket_dir,
+    }
+endif
+
+if platform_sunos
   summary_dict += {
       'Console owner file': console_owner_file,
   }

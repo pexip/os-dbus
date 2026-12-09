@@ -271,6 +271,140 @@ test_close_all (Fixture *f,
     }
 }
 
+/*
+ * Test that on Unix, _dbus_poll() has the POSIX poll() behaviour of
+ * ignoring negative fds, even if emulated in terms of select().
+ */
+static void
+test_poll_negative (Fixture *f,
+                    gconstpointer context G_GNUC_UNUSED)
+{
+  DBusPollFD poll_fds[3];
+  int ready;
+  size_t i;
+
+  memset (poll_fds, '\0', sizeof (poll_fds));
+
+  for (i = 0; i < G_N_ELEMENTS (poll_fds); i++)
+    {
+      poll_fds[i].fd = -(i + 1);
+      poll_fds[i].events = _DBUS_POLLIN | _DBUS_POLLOUT;
+      poll_fds[i].revents = -1;
+    }
+
+  ready = _dbus_poll (poll_fds, G_N_ELEMENTS (poll_fds), 0);
+
+  g_assert_cmpint (ready, ==, 0);
+
+  for (i = 0; i < G_N_ELEMENTS (poll_fds); i++)
+    g_assert_cmpint (poll_fds[i].revents, ==, 0);
+}
+
+/*
+ * Test that on Unix, _dbus_poll() has the POSIX poll() behaviour of
+ * reporting POLLNVAL for invalid fds, even if emulated in terms of select().
+ */
+static void
+test_poll_invalid (Fixture *f,
+                   gconstpointer context G_GNUC_UNUSED)
+{
+  DBusPollFD poll_fd;
+  int not_fd = -1;
+  int res;
+
+  /* not_fd is briefly a valid fd, but then we close it */
+  not_fd = dup (STDOUT_FILENO);
+
+  if (not_fd < 0)
+    g_error ("dup: %s", g_strerror (errno));
+
+  close (not_fd);
+  /* Now not_fd is *not* a valid fd */
+  res = fcntl (not_fd, F_GETFD, 0);
+  g_assert_cmpint ((res == -1 ? errno : 0), ==, EBADF);
+
+  memset (&poll_fd, '\0', sizeof (poll_fd));
+  poll_fd.fd = not_fd;
+  poll_fd.events = _DBUS_POLLOUT;
+  poll_fd.revents = -1;
+
+  res = _dbus_poll (&poll_fd, 1, 0);
+
+  g_assert_cmpint (res, ==, 1);
+  g_assert_cmpint (poll_fd.revents, ==, _DBUS_POLLNVAL);
+}
+
+/*
+ * Test that on Unix, if _dbus_poll() is emulated in terms of select(),
+ * a fd >= FD_SETSIZE is rejected with POLLNVAL rather than causing a
+ * buffer overflow.
+ */
+static void
+test_poll_high_fd (Fixture *f,
+                   gconstpointer context G_GNUC_UNUSED)
+{
+  DBusError d_error = DBUS_ERROR_INIT;
+  DBusPollFD poll_fd;
+  int high_fd = -1;
+  int res;
+
+  if (!_dbus_rlimit_raise_fd_limit (&d_error))
+    {
+      g_test_message ("_dbus_rlimit_raise_fd_limit: %s: %s",
+                      d_error.name, d_error.message);
+      g_test_skip ("Cannot raise fd limit to test poll() on high fd");
+      return;
+    }
+
+#ifdef F_DUPFD
+  high_fd = fcntl (STDOUT_FILENO, F_DUPFD, FD_SETSIZE);
+#else
+  high_fd = -1;
+  errno = ENOSYS;
+#endif
+
+  if (high_fd < 0)
+    {
+      g_test_message ("fcntl (STDOUT_FILENO, F_DUPFD, %d): %s",
+                      FD_SETSIZE, g_strerror (errno));
+      g_test_skip ("Cannot create high fd to test poll()");
+      return;
+    }
+
+  g_assert_cmpint (high_fd, >=, FD_SETSIZE);
+  g_test_message ("Obtained high fd %d", high_fd);
+
+  memset (&poll_fd, '\0', sizeof (poll_fd));
+  poll_fd.fd = high_fd;
+  poll_fd.events = _DBUS_POLLOUT;
+  poll_fd.revents = -1;
+
+  res = _dbus_poll (&poll_fd, 1, 0);
+
+#if defined(BROKEN_POLL) || !defined(HAVE_POLL)
+  g_test_message ("_dbus_poll() is emulated in terms of select()");
+  g_assert_cmpint (res, ==, 1);
+  g_assert_cmpint (poll_fd.revents, ==, _DBUS_POLLNVAL);
+#else
+  g_test_message ("_dbus_poll() is implemented in terms of poll()");
+  g_test_message ("%d event(s) ready immediately", res);
+
+  /* No assertion about whether standard output is ready for writing */
+  if (res == 0)
+    {
+      g_test_message ("A copy of stdout was not ready for writing");
+    }
+  else
+    {
+      g_test_message ("A copy of stdout was ready");
+      g_assert_cmpint (res, ==, 1);
+      g_assert_cmpint (poll_fd.revents, !=, 0);
+    }
+#endif
+
+  close (high_fd);
+}
+
 static void
 test_set_all_close_on_exec (Fixture *f,
                             gconstpointer context G_GNUC_UNUSED)
@@ -296,6 +430,67 @@ test_set_all_close_on_exec (Fixture *f,
       g_assert_true (check_valid_fd (f->fds[i], &cloexec));
       g_assert_true (cloexec);
     }
+}
+#endif
+
+#if defined(G_OS_UNIX) && defined(DBUS_ENABLE_X11_AUTOLAUNCH) && \
+  defined(DBUS_ENABLE_EMBEDDED_TESTS)
+static void
+test_autolaunch_failure (Fixture *f G_GNUC_UNUSED,
+                         gconstpointer context G_GNUC_UNUSED)
+{
+  DBusError d_error = DBUS_ERROR_INIT;
+  DBusGUID uuid;
+  DBusConnection *conn;
+  gchar *saved_display;
+  gchar *saved_launch;
+  gchar *helper;
+
+  helper = test_get_helper_executable ("test-exit" DBUS_EXEEXT);
+
+  if (helper == NULL)
+    {
+      g_test_skip ("DBUS_TEST_EXEC not set");
+      return;
+    }
+
+  if (!_dbus_read_local_machine_uuid (&uuid, FALSE, &d_error))
+    {
+      g_test_message ("%s", d_error.message);
+      g_test_skip ("Cannot autolaunch without a machine ID");
+      dbus_error_free (&d_error);
+      g_free (helper);
+      return;
+    }
+
+  saved_display = g_strdup (g_getenv ("DISPLAY"));
+  saved_launch = g_strdup (g_getenv ("DBUS_TEST_DBUS_LAUNCH"));
+
+  /* test-exit stands in for a dbus-launch that fails: it exits with
+   * status 1. If the buffer for dbus-launch's error output leaks,
+   * AddressSanitizer reports it when this test exits. */
+  g_setenv ("DISPLAY", ":nonexistent", TRUE);
+  g_setenv ("DBUS_TEST_DBUS_LAUNCH", helper, TRUE);
+
+  conn = dbus_connection_open_private ("autolaunch:", &d_error);
+  g_assert_null (conn);
+  g_test_message ("%s: %s", d_error.name, d_error.message);
+  g_assert_cmpstr (d_error.name, ==, DBUS_ERROR_SPAWN_EXEC_FAILED);
+  dbus_error_free (&d_error);
+
+  if (saved_display == NULL)
+    g_unsetenv ("DISPLAY");
+  else
+    g_setenv ("DISPLAY", saved_display, TRUE);
+
+  if (saved_launch == NULL)
+    g_unsetenv ("DBUS_TEST_DBUS_LAUNCH");
+  else
+    g_setenv ("DBUS_TEST_DBUS_LAUNCH", saved_launch, TRUE);
+
+  g_free (helper);
+  g_free (saved_display);
+  g_free (saved_launch);
 }
 #endif
 
@@ -330,8 +525,19 @@ main (int argc,
 #ifdef G_OS_UNIX
   g_test_add ("/sysdeps/close_all",
               Fixture, NULL, setup, test_close_all, teardown);
+  g_test_add ("/sysdeps/poll_invalid",
+              Fixture, NULL, setup, test_poll_invalid, teardown);
+  g_test_add ("/sysdeps/poll_high_fd",
+              Fixture, NULL, setup, test_poll_high_fd, teardown);
+  g_test_add ("/sysdeps/poll_negative",
+              Fixture, NULL, setup, test_poll_negative, teardown);
   g_test_add ("/sysdeps/set_all_close_on_exec",
               Fixture, NULL, setup, test_set_all_close_on_exec, teardown);
+#endif
+#if defined(G_OS_UNIX) && defined(DBUS_ENABLE_X11_AUTOLAUNCH) && \
+  defined(DBUS_ENABLE_EMBEDDED_TESTS)
+  g_test_add ("/sysdeps/autolaunch_failure",
+              Fixture, NULL, setup, test_autolaunch_failure, teardown);
 #endif
 
   ret = g_test_run ();

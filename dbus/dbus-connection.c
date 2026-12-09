@@ -494,8 +494,12 @@ _dbus_connection_queue_received_message_link (DBusConnection  *connection,
                           link);
   message = link->data;
 
-  /* If this is a reply we're waiting on, remove timeout for it */
-  reply_serial = dbus_message_get_reply_serial (message);
+  /* If this is a reply we're waiting on, remove timeout for it,
+   * but only do this for message types that can legitimately be a reply
+   * (method returns or errors) to avoid allowing attackers to send a
+   * signal that would be matched as though it was a method return. */
+  reply_serial = _dbus_message_get_reply_serial_if_reply (message);
+
   if (reply_serial != 0)
     {
       pending = _dbus_hash_table_lookup_int (connection->pending_replies,
@@ -1085,7 +1089,7 @@ _dbus_connection_acquire_io_path (DBusConnection *connection,
   
   if (connection->io_path_acquired)
     {
-      if (timeout_milliseconds != -1)
+      if (timeout_milliseconds >= 0)
         {
           _dbus_verbose ("waiting %d for IO path to be acquirable\n",
                          timeout_milliseconds);
@@ -2258,7 +2262,10 @@ _dbus_connection_peek_for_reply_unlocked (DBusConnection *connection,
     {
       DBusMessage *reply = link->data;
 
-      if (dbus_message_get_reply_serial (reply) == client_serial)
+      /* Only match message types that can legitimately be a reply
+       * (method returns or errors) to avoid allowing attackers to send a
+       * signal that would be matched as though it was a method return. */
+      if (_dbus_message_get_reply_serial_if_reply (reply) == client_serial)
         {
           _dbus_verbose ("%s reply to %d found in queue\n", _DBUS_FUNCTION_NAME, client_serial);
           return TRUE;
@@ -2286,7 +2293,10 @@ check_for_reply_unlocked (DBusConnection *connection,
     {
       DBusMessage *reply = link->data;
 
-      if (dbus_message_get_reply_serial (reply) == client_serial)
+      /* Only match message types that can legitimately be a reply
+       * (method returns or errors) to avoid allowing attackers to send a
+       * signal that would be matched as though it was a method return. */
+      if (_dbus_message_get_reply_serial_if_reply (reply) == client_serial)
 	{
 	  _dbus_list_remove_link (&connection->incoming_messages, link);
 	  connection->n_incoming  -= 1;
@@ -2510,7 +2520,7 @@ _dbus_connection_block_pending_call (DBusPendingCall *pending)
            */
           _dbus_verbose ("dbus_connection_send_with_reply_and_block() waiting for more memory\n");
 
-          _dbus_memory_pause_based_on_timeout (timeout_milliseconds - elapsed_milliseconds);
+          _dbus_memory_pause_based_on_timeout (-1);
         }
       else
         {          
@@ -2519,7 +2529,7 @@ _dbus_connection_block_pending_call (DBusPendingCall *pending)
                                                   pending,
                                                   DBUS_ITERATION_DO_READING |
                                                   DBUS_ITERATION_BLOCK,
-                                                  timeout_milliseconds - elapsed_milliseconds);
+                                                  -1);
         }
 
       goto recheck_status;
@@ -4658,10 +4668,18 @@ dbus_connection_dispatch (DBusConnection *connection)
    * the reply. We want consistent semantics in the case where we
    * dbus_connection_dispatch() the reply.
    */
-  
-  reply_serial = dbus_message_get_reply_serial (message);
-  pending = _dbus_hash_table_lookup_int (connection->pending_replies,
-                                         reply_serial);
+
+  /* Only match message types that can legitimately be a reply
+   * (method returns or errors) to avoid allowing attackers to send a
+   * signal that would be matched as though it was a method return. */
+  reply_serial = _dbus_message_get_reply_serial_if_reply (message);
+
+  if (reply_serial != 0)
+    pending = _dbus_hash_table_lookup_int (connection->pending_replies,
+                                           reply_serial);
+  else
+    pending = NULL;
+
   if (pending)
     {
       _dbus_verbose ("Dispatching a pending reply\n");
