@@ -548,7 +548,7 @@ if use_glib
             'srcs': [ 'internals/sysdeps.c' ],
             'link': [ libdbus_testutils, ],
             'deps': [ glib, gio, ],
-            'test_deps': [ test_sleep_forever ],
+            'test_deps': [ test_exit, test_sleep_forever ],
         },
         {
             'name': 'syslog',
@@ -602,6 +602,17 @@ if use_glib
         ]
 
     endif
+endif
+
+if use_glib and has_scm_rights and platform_unix and intrusive_tests
+    tests += [
+        {
+            'name': 'scm-rights',
+            'srcs': [ 'internals/scm-rights.c' ],
+            'link': [ libdbus_testutils, ],
+            'deps': [ glib, gio, ],
+        },
+    ]
 endif
 
 foreach test: tests
